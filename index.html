@@ -99,6 +99,15 @@
   .person .nm { min-width: 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .person .st { font-size: 11px; color: var(--muted); display: block; font-weight: 400; }
   #talkMute.on { background: #d93a3a; color: #fff; }
+  #talkScreen { margin-bottom: 12px; border-radius: 12px; overflow: hidden; background: #000; color: #fff; }
+  #talkScreen[hidden], #talkScreen video[hidden], #talkScreen img[hidden], #talkShare[hidden], #talkFull[hidden] { display: none; }
+  #talkScreen video, #talkScreen img { display: block; width: 100%; max-height: 70vh; object-fit: contain; cursor: zoom-in; }
+  #talkScreen .cap { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; font-size: 13px; }
+  #talkScreen .cap button { padding: 5px 10px; font-size: 13px; flex: none; }
+  #talkScreen:fullscreen, #talkScreen.max { display: flex; flex-direction: column; border-radius: 0; margin: 0; }
+  #talkScreen.max { position: fixed; inset: 0; z-index: 30; }
+  #talkScreen:fullscreen video, #talkScreen:fullscreen img, #talkScreen.max video, #talkScreen.max img { flex: 1; min-height: 0; max-height: none; cursor: zoom-out; }
+  #talkShare.on { background: #d93a3a; color: #fff; }
   .talk-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 15px; }
   #heading { cursor: default; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: manipulation; }
   .hdr-right { display: flex; align-items: center; gap: 8px; }
@@ -256,9 +265,15 @@
       </div>
       <div id="talkIn" hidden>
         <div class="talk-head"><b id="talkRoomTitle">Talk room</b><span class="hint" id="talkCount"></span></div>
+        <div id="talkScreen" hidden>
+          <div class="cap"><span id="talkScreenCap"></span><button type="button" class="secondary" id="talkFull">⛶ Full screen</button></div>
+          <video id="talkVideo" autoplay playsinline hidden></video>
+          <img id="talkShot" alt="Shared screen" hidden>
+        </div>
         <div class="people" id="talkPeople"></div>
         <div class="dj-row" style="margin-bottom:10px">
           <button type="button" class="secondary" id="talkMute">🎙 Mute</button>
+          <button type="button" class="secondary" id="talkShare" hidden>🖥 Share screen</button>
           <button type="button" class="secondary" id="talkLeave">Leave</button>
         </div>
         <div class="af-row">
@@ -689,7 +704,7 @@
   const FORCE_RELAY = /[?&]relay\b/.test(location.search); // testing aid: skip the direct connection
   const RELAY_AFTER = 8000; // ms to wait for a direct connection before relaying voices through MixMic
   const talk = { room: null, peer: null, title: "", mic: null, ctx: null, local: null, peers: new Map(), poll: 0, meter: 0,
-                 muted: false, vol: 1, busy: false, names: {}, localSpeaking: false,
+                 muted: false, vol: 1, busy: false, names: {}, localSpeaking: false, sharer: null, share: null, view: null, early: {},
                  relay: { on: false, node: null, sink: null, buf: null, len: 0, up: [], sending: false, since: 0, hearing: false, timer: 0 } };
   try { talk.vol = parseFloat(localStorage.getItem("jbTalkVol") || "1"); $("talkDuck").checked = localStorage.getItem("jbTalkDuck") !== "0"; } catch (e) {}
   $("talkVol").value = talk.vol;
@@ -711,12 +726,12 @@
   }
   function renderPeople() {
     const tiles = [`<div class="person ${talk.localSpeaking ? "speaking" : ""}"><span class="av">${esc(initials($("name").value || "You"))}</span>
-        <span class="nm">You<span class="st">${talk.muted ? "🔇 muted" : "🎙 on"}</span></span></div>`];
+        <span class="nm">You<span class="st">${talk.muted ? "🔇 muted" : "🎙 on"}${talk.share ? " · 🖥 sharing" : ""}</span></span></div>`];
     talk.peers.forEach((p, id) => {
       const st = p.state === "connected" ? (p.muted ? "🔇 muted" : "🎙 on")
                : p.state === "relay" ? (p.muted ? "🔇 muted" : "🎙 on · via relay") : "connecting…";
       tiles.push(`<div class="person ${p.speaking ? "speaking" : ""}" ${p.state === "relay" ? `title="${esc(relayWhy(p))}"` : ""}><span class="av">${esc(initials(p.name))}</span>
-          <span class="nm">${esc(p.name)}<span class="st">${st}</span></span></div>`);
+          <span class="nm">${esc(p.name)}<span class="st">${st}${talk.sharer === id ? " · 🖥 sharing" : ""}</span></span></div>`);
     });
     $("talkPeople").innerHTML = tiles.join("");
     $("talkCount").textContent = `${talk.peers.size + 1} in the room`;
@@ -764,6 +779,7 @@
     talk.peers.delete(id);
   }
   async function handleSignal(from, data) {
+    if (/^s-/.test(data.type || "")) { await screenSignal(from, data); return; } // screen sharing has its own connections
     let p = talk.peers.get(from);
     if (data.type === "relay") { if (!p) p = makePeer(from); p.diag = data.diag || null; goRelay(from, false); return; }
     if (p && p.relay) return; // already on the relay; ignore late connection messages
@@ -950,7 +966,9 @@
       talk.known = ids;
       j.members.forEach((m) => { talk.names[m.peer] = m.name; const p = talk.peers.get(m.peer); if (p) { p.name = m.name; p.muted = m.muted; } });
       [...talk.peers.keys()].forEach((id) => { if (!ids.has(id)) dropPeer(id); }); // they left
-      for (const sig of j.signals) await handleSignal(sig.from, sig.data);
+      syncScreen(j.members);
+      // A step on a connection that gets closed midway never finishes, so don't let it hold up later room updates.
+      for (const sig of j.signals) await Promise.race([handleSignal(sig.from, sig.data), nap(2000)]);
       talk.title = j.title; $("talkRoomTitle").textContent = j.title;
       renderPeople();
     } catch (e) {} finally { talk.busy = false; }
@@ -979,12 +997,217 @@
       $("accTalk").open = true;
       talkSay(j.members.length ? "" : "You're the first one here — friends can join from the list.", "ok");
       if (!j.members.length) $("talkMsg").dataset.first = "1";
-      renderPeople(); if (state) renderTalk();
+      renderPeople(); renderScreen(); if (state) renderTalk();
     } catch (err) {
       talkLeave(err && err.name === "NotAllowedError" ? "Microphone permission was declined." : (err && err.message) || "Couldn't join the room.");
     }
   }
+  // ---- Screen sharing: one person at a time. Each viewer gets a separate video connection, so voices are never
+  // renegotiated; viewers who can't be reached directly get still pictures (a few a second) through MixMic. ----
+  const canShare = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+  const screenUrl = (extra) => API + `api/talk/screen?room=${encodeURIComponent(talk.room)}&peer=${encodeURIComponent(talk.peer)}&client=${encodeURIComponent(client)}${extra || ""}`;
+  const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+  function renderScreen() {
+    const v = talk.view, other = talk.sharer;
+    $("talkScreen").hidden = !(other || talk.share);
+    $("talkVideo").hidden = !(v && !v.relay && v.live); $("talkShot").hidden = !(v && v.relay && v.live);
+    $("talkFull").hidden = !(v && v.live);
+    $("talkScreenCap").textContent = talk.share ? "🖥 You're sharing your screen with the room"
+      : other ? `🖥 ${talk.names[other] || "Someone"}'s screen${!v || !v.live ? " — connecting…" : v.relay ? " · via relay (slower, no sound)" : ""}` : "";
+    $("talkShare").hidden = !canShare; $("talkShare").disabled = !!other && !talk.share;
+    $("talkShare").textContent = talk.share ? "⏹ Stop sharing" : "🖥 Share screen";
+    $("talkShare").classList.toggle("on", !!talk.share);
+    if ($("talkScreen").hidden || $("talkFull").hidden) screenFull(false);
+  }
+  function screenFull(on) {
+    const el = $("talkScreen");
+    if (on && el.requestFullscreen) el.requestFullscreen().catch(() => el.classList.add("max"));
+    else if (on) el.classList.add("max"); // iPhones: fill the page instead
+    else { el.classList.remove("max"); if (document.fullscreenElement === el) document.exitFullscreen().catch(() => {}); }
+  }
+  const isFull = () => document.fullscreenElement === $("talkScreen") || $("talkScreen").classList.contains("max");
+  // Called with every poll: who is sharing, and who still needs to be sent our screen.
+  function syncScreen(members) {
+    const s = members.find((m) => m.sharing), was = talk.sharer;
+    talk.sharer = s ? s.peer : null;
+    if (talk.view && talk.view.from !== talk.sharer) closeView();
+    if (talk.share) {
+      const ids = new Set(members.map((m) => m.peer));
+      [...talk.share.viewers.keys()].forEach((id) => { if (!ids.has(id)) dropViewer(id); });
+      ids.forEach((id) => { if (!talk.share.viewers.has(id)) addViewer(id); });
+    }
+    if (was !== talk.sharer) renderPeople();
+    renderScreen();
+  }
+
+  // Sharing side
+  async function startShare() {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { width: { max: 1920 }, height: { max: 1200 }, frameRate: { ideal: 15, max: 30 } },
+        audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        systemAudio: "exclude", windowAudio: "exclude", // tab sound only: the whole computer's sound would echo the call
+        selfBrowserSurface: "exclude", surfaceSwitching: "include" });
+    } catch (e) {
+      if (/system/i.test((e && e.message) || "")) talkSay("Your Mac blocked it: allow this browser in System Settings › Privacy & Security › Screen Recording.", "err");
+      return; // otherwise they just closed the picker
+    }
+    const stop = () => stream.getTracks().forEach((t) => t.stop());
+    if (!talk.room || talk.share) return stop();
+    const room = talk.room;
+    try { await post("api/talk/share", { peer: talk.peer, on: true }); }
+    catch (e) { stop(); talkSay(e.message, "err"); return; }
+    if (talk.room !== room) return stop();
+    const track = stream.getVideoTracks()[0]; try { track.contentHint = "detail"; } catch (e) {} // keep text sharp
+    talk.share = { sid: Math.random().toString(36).slice(2), stream, viewers: new Map(), ticker: null };
+    track.onended = () => stopShare(); // the browser's own "Stop sharing" button
+    if (track.readyState === "ended") { stopShare(); return; }
+    talkSay("");
+    (talk.known || new Set()).forEach((id) => addViewer(id));
+    renderPeople(); renderScreen();
+  }
+  function stopShare(leaving) {
+    const S = talk.share; if (!S) return;
+    [...S.viewers.keys()].forEach(dropViewer);
+    if (S.ticker) S.ticker.terminate();
+    S.stream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+    talk.share = null;
+    if (!leaving) { post("api/talk/share", { peer: talk.peer, on: false }).catch(() => {}); renderPeople(); }
+    renderScreen();
+  }
+  function dropViewer(id) {
+    const v = talk.share && talk.share.viewers.get(id); if (!v) return;
+    clearTimeout(v.timer); if (v.pc) v.pc.close();
+    talk.share.viewers.delete(id);
+  }
+  async function addViewer(id) {
+    const S = talk.share, v = { pc: null, relay: false, pending: [], timer: 0 }, sid = S.sid;
+    S.viewers.set(id, v);
+    const p = talk.peers.get(id);
+    if (FORCE_RELAY || (p && p.relay)) return viewerRelay(id, v); // voice already needs the relay, so video would too
+    try {
+      const pc = v.pc = new RTCPeerConnection({ iceServers: ICE });
+      S.stream.getTracks().forEach((t) => pc.addTrack(t, S.stream));
+      pc.onicecandidate = (e) => { if (e.candidate) sendSignal(id, { type: "s-cand", sid, candidate: e.candidate.toJSON() }); };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "connected") clearTimeout(v.timer);
+        else if (pc.connectionState === "failed") viewerRelay(id, v);
+      };
+      v.timer = setTimeout(() => { if (pc.connectionState !== "connected") viewerRelay(id, v); }, 10000);
+      await pc.setLocalDescription(await pc.createOffer());
+      if (v.relay || talk.share !== S) return;
+      sendSignal(id, { type: "s-offer", sid, sdp: pc.localDescription.sdp });
+      const each = Math.max(600000, Math.min(2500000, 6000000 / S.viewers.size)); // share the upload between viewers
+      S.viewers.forEach((w) => w.pc && w.pc.getSenders().forEach((s) => {
+        if (!s.track || s.track.kind !== "video") return;
+        const q = s.getParameters(); if (!q.encodings || !q.encodings.length) return;
+        q.encodings[0].maxBitrate = each; s.setParameters(q).catch(() => {});
+      }));
+    } catch (e) { viewerRelay(id, v); }
+  }
+  function viewerRelay(id, v) {
+    const S = talk.share; if (v.relay || !S || S.viewers.get(id) !== v) return;
+    v.relay = true; clearTimeout(v.timer); if (v.pc) { v.pc.close(); v.pc = null; }
+    sendSignal(id, { type: "s-relay", sid: S.sid });
+    if (!S.ticker) shootScreen(S);
+  }
+  // Uploads pictures while anyone needs them. The clock runs in a worker because this tab is usually in the background,
+  // where normal timers slow right down.
+  function shootScreen(S) {
+    const vid = document.createElement("video"), cv = document.createElement("canvas"), cx = cv.getContext("2d");
+    vid.muted = true; vid.playsInline = true; vid.srcObject = new MediaStream(S.stream.getVideoTracks()); vid.play().catch(() => {});
+    let busy = false, q = 0.6, last = null;
+    const shoot = async () => {
+      if (busy || talk.share !== S || !vid.videoWidth || ![...S.viewers.values()].some((v) => v.relay)) return;
+      busy = true;
+      try {
+        const k = Math.min(1, 1600 / vid.videoWidth), w = Math.round(vid.videoWidth * k), h = Math.round(vid.videoHeight * k);
+        if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+        cx.drawImage(vid, 0, 0, w, h);
+        let blob = await new Promise((r) => cv.toBlob(r, "image/webp", q));
+        if (!blob || blob.type !== "image/webp") blob = await new Promise((r) => cv.toBlob(r, "image/jpeg", q)); // Safari
+        if (!blob) return;
+        if (blob.size > 200000) q = Math.max(0.2, q - 0.1); else if (blob.size < 100000) q = Math.min(0.75, q + 0.03);
+        if (blob.size > 600000) return;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (last && last.length === bytes.length && last.every((b, i) => b === bytes[i])) return; // nothing changed
+        const r = await fetch(screenUrl(), { method: "POST", body: bytes });
+        if (r.ok) last = bytes;
+      } catch (e) {} finally { busy = false; }
+    };
+    S.ticker = new Worker(URL.createObjectURL(new Blob(["setInterval(() => postMessage(0), 250)"], { type: "application/javascript" })));
+    S.ticker.onmessage = shoot;
+  }
+
+  // Watching side
+  function closeView() {
+    const v = talk.view; if (!v) return;
+    talk.view = null; if (v.pc) v.pc.close();
+    $("talkVideo").srcObject = null; $("talkShot").removeAttribute("src");
+    if (v.url) URL.revokeObjectURL(v.url);
+  }
+  async function watchFrames(v) {
+    while (talk.view === v) {
+      let wait = 1000;
+      try {
+        const r = await fetch(screenUrl("&since=" + v.seq), { cache: "no-store" });
+        if (r.status === 200) {
+          const blob = await r.blob(); if (talk.view !== v) return;
+          v.seq = parseInt(r.headers.get("X-Seq"), 10) || v.seq;
+          const old = v.url; v.url = URL.createObjectURL(blob); $("talkShot").src = v.url;
+          if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+          if (!v.live) { v.live = true; renderScreen(); }
+          wait = 60;
+        } else if (r.status === 204) wait = 250;
+      } catch (e) {}
+      await nap(wait);
+    }
+  }
+  async function screenSignal(from, d) {
+    try {
+      if (d.type === "s-offer" || d.type === "s-relay") {
+        if (talk.sharer !== from) return; // they already stopped
+        closeView();
+        const v = talk.view = { from, sid: d.sid, pc: null, relay: d.type === "s-relay", live: false, seq: 0, url: null };
+        renderScreen();
+        if (v.relay) { watchFrames(v); return; }
+        const pc = v.pc = new RTCPeerConnection({ iceServers: ICE });
+        pc.onicecandidate = (e) => { if (e.candidate) sendSignal(from, { type: "s-cand", sid: d.sid, candidate: e.candidate.toJSON() }); };
+        pc.ontrack = (e) => {
+          if (talk.view !== v) return;
+          const el = $("talkVideo"), stream = e.streams[0] || new MediaStream([e.track]);
+          if (el.srcObject !== stream) el.srcObject = stream;
+          el.muted = false; el.volume = talk.vol; el.play().catch(() => { el.muted = true; el.play().catch(() => {}); });
+        };
+        pc.onconnectionstatechange = () => { if (talk.view === v && pc.connectionState === "connected") { v.live = true; renderScreen(); } };
+        await pc.setRemoteDescription({ type: "offer", sdp: d.sdp });
+        for (const c of (talk.early[d.sid] || []).splice(0)) await pc.addIceCandidate(c).catch(() => {});
+        await pc.setLocalDescription(await pc.createAnswer());
+        sendSignal(from, { type: "s-answer", sid: d.sid, sdp: pc.localDescription.sdp });
+        return;
+      }
+      const mine = talk.share && talk.share.sid === d.sid ? talk.share.viewers.get(from) : null;
+      if (d.type === "s-answer" && mine && mine.pc) {
+        await mine.pc.setRemoteDescription({ type: "answer", sdp: d.sdp });
+        for (const c of mine.pending.splice(0)) await mine.pc.addIceCandidate(c).catch(() => {});
+      } else if (d.type === "s-cand") {
+        if (talk.share && talk.share.sid === d.sid) {
+          if (!mine || !mine.pc) return;
+          if (mine.pc.remoteDescription) await mine.pc.addIceCandidate(d.candidate).catch(() => {}); else mine.pending.push(d.candidate);
+        } else if (talk.view && talk.view.sid === d.sid) {
+          if (talk.view.pc && talk.view.pc.remoteDescription) await talk.view.pc.addIceCandidate(d.candidate).catch(() => {});
+        } else (talk.early[d.sid] = talk.early[d.sid] || []).push(d.candidate); // overtook its offer
+      }
+    } catch (e) {}
+  }
+  $("talkShare").addEventListener("click", () => { if (talk.share) stopShare(); else startShare(); });
+  ["talkFull", "talkVideo", "talkShot"].forEach((id) => $(id).addEventListener("click", () => screenFull(!isFull())));
+  document.addEventListener("fullscreenchange", () => { $("talkFull").textContent = isFull() ? "✕ Exit full screen" : "⛶ Full screen"; });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("talkScreen").classList.remove("max"); });
+
   async function talkLeave(msg, closed) {
+    stopShare(true); closeView(); talk.sharer = null; talk.early = {};
     clearInterval(talk.poll); clearInterval(talk.meter);
     if (talk.room && !closed) fetch(API + "api/talk/leave", { method: "POST", keepalive: true, headers: { "Content-Type": "application/json", "X-Client": client },
                                                                body: JSON.stringify({ peer: talk.peer }) }).catch(() => {});
@@ -993,7 +1216,7 @@
     if (talk.mic) talk.mic.getTracks().forEach((t) => t.stop());
     if (talk.ctx) talk.ctx.close().catch(() => {});
     Object.assign(talk, { room: null, peer: null, title: "", mic: null, ctx: null, local: null, poll: 0, meter: 0, localSpeaking: false, known: null });
-    talkSay(msg || "");
+    renderScreen(); talkSay(msg || "");
     if (state) renderTalk();
   }
   const rmsOf = (a) => { const b = new Float32Array(a.fftSize); a.getFloatTimeDomainData(b); let s = 0; for (const v of b) s += v * v; return Math.sqrt(s / b.length); };
@@ -1033,6 +1256,7 @@
   $("talkLeave").addEventListener("click", () => talkLeave("You left the room."));
   $("talkVol").addEventListener("input", () => {
     talk.vol = parseFloat($("talkVol").value); $("talkVolTxt").textContent = Math.round(talk.vol * 100) + "%";
+    $("talkVideo").volume = talk.vol;
     talk.peers.forEach((p) => { if (p.audio) p.audio.volume = talk.vol; if (p.gain) p.gain.gain.value = talk.vol; });
     try { localStorage.setItem("jbTalkVol", talk.vol); } catch (e) {}
   });
